@@ -70,26 +70,22 @@ variables:
   restore_delay: !input restore_delay
   phone_device: !input phone_device
 
-  phone_audio_entities: >
+  phone_audio_entity: >
     {{ device_entities(phone_device)
        | select('match', '^sensor\\..*_audio_mode$')
-       | list }}
+       | list | first }}
 
-  phone_music_entities: >
+  phone_music_entity: >
     {{ device_entities(phone_device)
        | select('match', '^binary_sensor\\..*_music_active$')
-       | list }}
+       | list | first }}
 
 triggers:
   - trigger: template
     value_template: >
-      {{ phone_audio_entities | count == 1
-         and phone_music_entities | count == 1
-         and (
-           states(phone_audio_entities[0]) in
+      {{ states(phone_audio_entity) in
              ['ringing', 'in_call', 'assistant_conversation']
-           or is_state(phone_music_entities[0], 'on')
-         ) }}
+         or is_state(phone_music_entity, 'on') }}
 
 conditions:
   - condition: media_player.is_playing
@@ -114,9 +110,9 @@ actions:
       volume_level: "{{ restore_start_level }}"
 
   - wait_template: >
-      {{ states(phone_audio_entities[0]) not in
+      {{ states(phone_audio_entity) not in
            ['ringing', 'in_call', 'assistant_conversation']
-         and is_state(phone_music_entities[0], 'off') }}
+         and is_state(phone_music_entity, 'off') }}
 
   - repeat:
       sequence:
