@@ -1,0 +1,144 @@
+
+blueprint:
+  name: Reduce Player Volume
+  description: Reduce music volume during phone activity and restore it afterwards.
+  domain: automation
+
+  input:
+    music_player_entity:
+      name: Music Player
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+
+    phone_device:
+      name: Phone
+      selector:
+        device:
+
+    lowered_volume:
+      name: Lowered Volume
+      default: 0.28
+      selector:
+        number:
+          min: 0
+          max: 1
+          step: 0.01
+          mode: slider
+
+    restore_stepping:
+      name: Restore Stepping
+      default: 0.03
+      selector:
+        number:
+          min: 0.01
+          max: 0.06
+          step: 0.01
+          mode: box
+
+    restore_delay:
+      name: Restore Delay
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 3
+          step: 1
+          unit_of_measurement: seconds
+          mode: box
+
+# Entity discovery for trigger setup
+trigger_variables:
+  phone_device: !input phone_device
+
+  phone_audio_entities: >
+    {{ device_entities(phone_device)
+       | select('match', '^sensor\\..*_audio_mode$')
+       | list }}
+
+  phone_music_entities: >
+    {{ device_entities(phone_device)
+       | select('match', '^binary_sensor\\..*_music_active$')
+       | list }}
+
+# Variables available to actions
+variables:
+  music_player_entity: !input music_player_entity
+  lowered_volume: !input lowered_volume
+  restore_stepping: !input restore_stepping
+  restore_delay: !input restore_delay
+  phone_device: !input phone_device
+
+  phone_audio_entities: >
+    {{ device_entities(phone_device)
+       | select('match', '^sensor\\..*_audio_mode$')
+       | list }}
+
+  phone_music_entities: >
+    {{ device_entities(phone_device)
+       | select('match', '^binary_sensor\\..*_music_active$')
+       | list }}
+
+triggers:
+  - trigger: template
+    value_template: >
+      {{ phone_audio_entities | count == 1
+         and phone_music_entities | count == 1
+         and (
+           states(phone_audio_entities[0]) in
+             ['ringing', 'in_call', 'assistant_conversation']
+           or is_state(phone_music_entities[0], 'on')
+         ) }}
+
+conditions:
+  - condition: media_player.is_playing
+    target:
+      entity_id: !input music_player_entity
+    options:
+      for: "00:00:00"
+
+actions:
+  - variables:
+      player_volume: >
+        {{ state_attr(music_player_entity, 'volume_level') | float(0) }}
+
+  - variables:
+      restore_start_level: >
+        {{ [ lowered_volume | float(0), player_volume ] | min }}
+
+  - action: media_player.volume_set
+    target:
+      entity_id: !input music_player_entity
+    data:
+      volume_level: "{{ restore_start_level }}"
+
+  - wait_template: >
+      {{ states(phone_audio_entities[0]) not in
+           ['ringing', 'in_call', 'assistant_conversation']
+         and is_state(phone_music_entities[0], 'off') }}
+
+  - repeat:
+      sequence:
+        - action: media_player.volume_set
+          target:
+            entity_id: !input music_player_entity
+          data:
+            volume_level: >
+              {{ [
+                player_volume | float(0) +
+                repeat.index * (restore_stepping | float(0.03)),
+                (player_volume + 0.03) | float(0),
+                1 | float(0)
+              ] | min }}
+
+        - delay:
+            seconds: "{{ restore_delay }}"
+
+      while:
+        - condition: template
+          value_template: >
+            {{ state_attr(music_player_entity, 'volume_level') | float(0)
+               < player_volume | float(0) }}
+
+mode: single
