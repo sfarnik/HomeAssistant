@@ -1,0 +1,62 @@
+
+blueprint:
+  name: Reset daily smart plug values
+  description: >
+    Briefly power-cycle only selected switches that are OFF,
+    allowing their daily runtime and energy values to reset.
+    Switches already ON are left untouched.
+  domain: automation
+
+  input:
+    plugs:
+      name: Smart plugs
+      description: Select the switches to consider.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: switch
+
+    execution_time:
+      name: Execution time
+      default: "00:05:00"
+      selector:
+        time:
+
+    reset_duration:
+      name: Reset duration
+      default:
+        seconds: 5
+      selector:
+        duration:
+          enable_day: false
+          enable_second: true
+
+triggers:
+  - trigger: time
+    at: !input execution_time
+
+variables:
+  plugs: !input plugs
+  plugs_to_reset: >
+    {{ expand(plugs)
+       | selectattr('state', 'eq', 'off')
+       | map(attribute='entity_id')
+       | list }}
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ plugs_to_reset | count > 0 }}"
+    then:
+      - action: switch.turn_on
+        target:
+          entity_id: "{{ plugs_to_reset }}"
+
+      - delay: !input reset_duration
+
+      - action: switch.turn_off
+        target:
+          entity_id: "{{ plugs_to_reset }}"
+
+mode: single
