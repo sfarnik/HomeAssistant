@@ -1,0 +1,638 @@
+blueprint:
+  name: Appliance power cycle monitor
+  description: >-
+    Detects an appliance cycle from a power or current sensor and optionally
+    switches the appliance off after completion.
+
+    The appliance may either have a standby mode (it is already switched on
+    and ready for input when the monitored power switch is turned on), or it
+    may need to be switched on separately after power is applied.
+  domain: automation
+
+  input:
+
+    power_switch:
+      name: Power switch
+      description: The switch that supplies power to the appliance.
+      selector:
+        entity:
+          domain: switch
+
+    load_sensor:
+      name: Load sensor
+      description: Sensor measuring appliance power or current.
+      selector:
+        entity:
+          device_class:
+            - power
+            - current
+
+    appliance_has_standby:
+      name: Appliance has standby mode
+      description: >-
+        Enable when the appliance is already switched on and ready for input
+        as soon as the power switch is turned on. You can then make settings
+        and press Start. Disable when the appliance must first be switched on
+        separately after power is supplied, such as a washing machine.
+      default: true
+      selector:
+        boolean: {}
+
+    activity_multiplier:
+      name: Activity multiplier
+      description: >-
+        A load must exceed the learned standby/idle reference by this factor
+        to be considered a significant activity spike. Used for appliances
+        with standby mode.
+      default: 2
+      selector:
+        number:
+          min: 1.1
+          max: 20
+          step: 0.1
+          mode: box
+
+    baseline_sample_limit:
+      name: Baseline sample limit
+      description: Number of recent standby samples used for the learned median.
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 20
+          step: 1
+          mode: box
+
+    minimum_active_time:
+      name: Minimum active time
+      description: >-
+        Minimum time a detected activity must remain active before it is
+        accepted as a real appliance cycle.
+      default:
+        minutes: 2
+      selector:
+        duration: {}
+
+    idle_stability:
+      name: Idle stability
+      description: >-
+        Short confirmation delay after the load returns to the idle reference.
+        Prevents brief load drops from starting the completion timer.
+      default:
+        seconds: 5
+      selector:
+        duration: {}
+
+    completion_time:
+      name: Completion time
+      description: >-
+        The load must remain at or below the idle reference for this long to
+        confirm that the appliance cycle has finished.
+      default:
+        minutes: 15
+      selector:
+        duration: {}
+
+    response_timeout:
+      name: Response timeout
+      description: >-
+        Time to wait for the Keep response after completion is detected.
+        If there is no response within this time, the power switch is turned off.
+      default:
+        seconds: 20
+      selector:
+        duration: {}
+
+    shutdown_delay:
+      name: Shutdown delay
+      description: Delay between confirmed completion and switching the power off.
+      default:
+        minutes: 10
+      selector:
+        duration: {}
+
+    test_mode:
+      name: Test mode
+      description: >-
+        Detect and report completion, but never switch the power off.
+      default: true
+      selector:
+        boolean: {}
+
+    notification_target:
+      name: Notification target
+      description: Optional notify service used for status and test messages.
+      selector:
+        entity:
+          domain: notify
+
+    completion_notification:
+      name: Completion notification
+      description: Message sent when completion is confirmed outside test mode.
+      default: "{{ load_sensor_name }} has finished."
+      selector:
+        text:
+          multiline: false
+
+    shutdown_notification:
+      name: Shutdown notification
+      description: Message sent after the shutdown delay when power is switched off.
+      default: "{{ power_switch_name }} has been switched off."
+      selector:
+        text:
+          multiline: false
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: !input power_switch
+    from: "off"
+    to: "on"
+
+variables:
+  input_text_helper: "input_text.appliance_power_cycle"
+  power_switch_entity: !input power_switch
+  power_switch_name: "{{ state_attr(power_switch_entity, 'friendly_name') or power_switch_entity }}"
+  load_sensor_entity: !input load_sensor
+  load_sensor_name: "{{ state_attr(load_sensor_entity, 'friendly_name') or load_sensor_entity }}"
+  standby_mode: !input appliance_has_standby
+  multiplier: !input activity_multiplier
+  sample_limit: !input baseline_sample_limit
+  test_mode_enabled: !input test_mode
+  notify_target: !input notification_target
+  completion_message: !input completion_notification
+  shutdown_message: !input shutdown_notification
+
+conditions: []
+
+actions:
+  - variables:
+      baseline_samples: []
+      idle_reference: 0
+      activity_detected: false
+
+  - repeat:
+      while:
+        - condition: state
+          entity_id: !input power_switch
+          state: "on"
+      sequence:
+
+        # A power switch turning on does not necessarily mean the appliance itself
+        # is already running. The two startup modes deliberately use different
+        # baseline semantics.
+        - choose:
+
+            - conditions:
+                - condition: template
+                  value_template: "{{ not standby_mode }}"
+              sequence:
+
+                # For a non-standby appliance, zero immediately after power-on is
+                # the idle reference. The first sustained non-zero load is a
+                # candidate activity event.
+                - variables:
+                    idle_reference: 0
+
+                - repeat:
+                    while:
+                      - condition: template
+                        value_template: >-
+                          {{ is_state(power_switch_entity, 'on') and
+                             not activity_detected }}
+                    sequence:
+
+                      - wait_for_trigger:
+                          - trigger: state
+                            entity_id: !input load_sensor
+                          - trigger: state
+                            entity_id: !input power_switch
+                            to: "off"
+
+                      - if:
+                          - condition: state
+                            entity_id: !input power_switch
+                            state: "off"
+                        then:
+                          - stop: Power switch was turned off before activity was confirmed.
+
+                      - variables:
+                          current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                      - if:
+                          - condition: template
+                            value_template: "{{ current_load > idle_reference }}"
+                        then:
+
+                          # Candidate activity must survive the configured minimum
+                          # active time. If it drops back to idle, resume waiting.
+                          - delay: !input minimum_active_time
+
+                          - if:
+                              - condition: state
+                                entity_id: !input power_switch
+                                state: "off"
+                            then:
+                              - stop: Power switch was turned off during activity confirmation.
+
+                          - variables:
+                              current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                          - if:
+                              - condition: template
+                                value_template: "{{ current_load > idle_reference }}"
+                            then:
+                              - variables:
+                                  activity_detected: true
+
+            - conditions:
+                - condition: template
+                  value_template: "{{ standby_mode }}"
+              sequence:
+
+                # A standby appliance should normally leave 0 W and enter its
+                # standby state shortly after power is applied. We therefore give
+                # it one short startup window. If it stays at 0 W through that
+                # window, a later non-zero value is treated as the actual start.
+                - wait_for_trigger:
+                    - trigger: state
+                      entity_id: !input load_sensor
+                    - trigger: state
+                      entity_id: !input power_switch
+                      to: "off"
+                  timeout: !input idle_stability
+                  continue_on_timeout: true
+
+                - if:
+                    - condition: state
+                      entity_id: !input power_switch
+                      state: "off"
+                  then:
+                    - stop: Power switch was turned off during standby detection.
+
+                - variables:
+                    current_load: "{{ states(load_sensor_entity) | float(0) }}"
+                    baseline_samples: >-
+                      {% set value = states(load_sensor_entity) | float(0) %}
+                      {{ [value] if value > 0 else [] }}
+
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ wait.trigger is none and current_load <= 0 }}
+                  then:
+
+                    # No standby load appeared during the startup window. From this
+                    # point on, 0 W is the valid idle reference and the first
+                    # sustained non-zero load is activity.
+                    - variables:
+                        idle_reference: 0
+
+                    - repeat:
+                        while:
+                          - condition: template
+                            value_template: >-
+                              {{ is_state(power_switch_entity, 'on') and
+                                 not activity_detected }}
+                        sequence:
+
+                          - wait_for_trigger:
+                              - trigger: state
+                                entity_id: !input load_sensor
+                              - trigger: state
+                                entity_id: !input power_switch
+                                to: "off"
+
+                          - if:
+                              - condition: state
+                                entity_id: !input power_switch
+                                state: "off"
+                            then:
+                              - stop: Power switch was turned off before activity was confirmed.
+
+                          - variables:
+                              current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                          - if:
+                              - condition: template
+                                value_template: "{{ current_load > 0 }}"
+                            then:
+
+                              - delay: !input minimum_active_time
+
+                              - if:
+                                  - condition: state
+                                    entity_id: !input power_switch
+                                    state: "off"
+                                then:
+                                  - stop: Power switch was turned off during activity confirmation.
+
+                              - variables:
+                                  current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                              - if:
+                                  - condition: template
+                                    value_template: "{{ current_load > 0 }}"
+                                then:
+                                  - variables:
+                                      activity_detected: true
+
+                  else:
+
+                    # A non-zero standby value was observed during the startup
+                    # window. Learn it as the idle baseline and use the median for
+                    # subsequent activity detection.
+                    - repeat:
+                        while:
+                          - condition: template
+                            value_template: >-
+                              {{ is_state(power_switch_entity, 'on') and
+                                 not activity_detected }}
+                        sequence:
+
+                          - wait_for_trigger:
+                              - trigger: state
+                                entity_id: !input load_sensor
+                              - trigger: state
+                                entity_id: !input power_switch
+                                to: "off"
+
+                          - if:
+                              - condition: state
+                                entity_id: !input power_switch
+                                state: "off"
+                            then:
+                              - stop: Power switch was turned off before activity was confirmed.
+
+                          - variables:
+                              current_load: "{{ states(load_sensor_entity) | float(0) }}"
+                              previous_median: >-
+                                {% set values = baseline_samples | sort %}
+                                {% if values | length == 0 %}
+                                  0
+                                {% elif values | length % 2 == 1 %}
+                                  {{ values[(values | length - 1) // 2] }}
+                                {% else %}
+                                  {{ (values[(values | length // 2) - 1] + values[values | length // 2]) / 2 }}
+                                {% endif %}
+
+                          - choose:
+
+                              - conditions:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ baseline_samples | length > 0 and
+                                         previous_median | float(0) > 0 and
+                                         current_load > (previous_median | float(0)) * (multiplier | float) }}
+                                sequence:
+
+                                  - variables:
+                                      idle_reference: "{{ previous_median | float(0) }}"
+
+                                  - delay: !input minimum_active_time
+
+                                  - if:
+                                      - condition: state
+                                        entity_id: !input power_switch
+                                        state: "off"
+                                    then:
+                                      - stop: Power switch was turned off during activity confirmation.
+
+                                  - variables:
+                                      current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                                  - if:
+                                      - condition: template
+                                        value_template: "{{ current_load > idle_reference }}"
+                                    then:
+                                      - variables:
+                                          activity_detected: true
+                                    else:
+                                      - variables:
+                                          baseline_samples: >-
+                                            {% set values = baseline_samples + ([current_load] if current_load > 0 else []) %}
+                                            {{ values[-(sample_limit | int):] }}
+
+                              - conditions:
+                                  - condition: template
+                                    value_template: "{{ current_load > 0 }}"
+                                sequence:
+                                  - variables:
+                                      baseline_samples: >-
+                                        {% set values = baseline_samples + [current_load] %}
+                                        {{ values[-(sample_limit | int):] }}
+
+                              - conditions: []
+                                sequence:
+
+                                  # Do not let a temporary 0 W reading corrupt a
+                                  # learned non-zero standby baseline.
+                                  - delay: "00:00:00"
+
+        # The activity phase is now independent of how the activity was detected.
+        # Once confirmed, the learned idle reference is frozen.
+        - variables:
+            exit_reason: null
+
+        - repeat:
+            while:
+              - condition: template
+                value_template: "{{ exit_reason is none }}"
+            sequence:
+
+              - variables:
+                  active_ids: >-
+                    {{ states(input_text_helper) | from_json(default=[]) }}
+                  my_id: "{{ this.attributes.id | int }}"
+
+              - service: input_text.set_value
+                target:
+                  entity_id: "{{ input_text_helper }}"
+                data:
+                  value: >-
+                    {{ (active_ids + [my_id]) | unique | list | tojson }}
+
+              - wait_for_trigger:
+                  - trigger: state
+                    entity_id: !input load_sensor
+                  - trigger: state
+                    entity_id: !input power_switch
+                    to: "off"
+
+              - if:
+                  - condition: state
+                    entity_id: !input power_switch
+                    state: "off"
+                then:
+                  - variables:
+                      exit_reason: "Power switch was turned off during the appliance cycle."
+
+              # Everything below this point is skipped once an exit reason exists.
+              - if:
+                  - condition: template
+                    value_template: "{{ exit_reason is none }}"
+                then:
+
+                  - variables:
+                      current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                  - if:
+                      - condition: template
+                        value_template: "{{ current_load <= idle_reference }}"
+                    then:
+
+                      # Confirm that the appliance really stays idle before starting
+                      # the completion timer. If it becomes active again, simply continue.
+                      - delay: !input idle_stability
+
+                      - if:
+                          - condition: state
+                            entity_id: !input power_switch
+                            state: "off"
+                        then:
+                          - variables:
+                              exit_reason: "Power switch was turned off during idle confirmation."
+
+                      - if:
+                          - condition: template
+                            value_template: "{{ exit_reason is none }}"
+                        then:
+
+                          - variables:
+                              current_load: "{{ states(load_sensor_entity) | float(0) }}"
+
+                          - if:
+                              - condition: template
+                                value_template: "{{ current_load <= idle_reference }}"
+                            then:
+
+                              - wait_for_trigger:
+                                  - trigger: template
+                                    value_template: >-
+                                      {{ states(load_sensor_entity) | float(0) > idle_reference }}
+                                  - trigger: state
+                                    entity_id: !input power_switch
+                                    to: "off"
+                                timeout: !input completion_time
+                                continue_on_timeout: true
+
+                              - if:
+                                  - condition: state
+                                    entity_id: !input power_switch
+                                    state: "off"
+                                then:
+                                  - variables:
+                                      exit_reason: "Power switch was turned off during completion detection."
+
+                              - if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ wait.trigger is none and
+                                         exit_reason is none }}
+                                then:
+
+                                  - if:
+                                      - condition: template
+                                        value_template: "{{ test_mode_enabled }}"
+                                    then:
+
+                                      - service: notify.send_message
+                                        target:
+                                          entity_id: !input notification_target
+                                        data:
+                                          title: "{{ this.attributes.friendly_name }}"
+                                          message: >-
+                                            TEST MODE:
+                                            {{ load_sensor_name }} completed. {{ power_switch_name }} will NOT be switched off.
+
+                                      - variables:
+                                          exit_reason: "Completion detected in test mode."
+
+                                  - if:
+                                      - condition: template
+                                        value_template: "{{ exit_reason is none }}"
+                                    then:
+
+                                      - service: "{{ notify_target | replace('notify.', 'notify.mobile_app_') }}"
+                                        data:
+                                          title: "{{ this.attributes.friendly_name }}"
+                                          message: "{{ completion_message }}"
+                                          data:
+                                            tag: "{{ this.attributes.id }}"
+                                            actions:
+                                              - action: "{{ this.entity_id }}_keep"
+                                                title: "Keep"
+
+                                      - wait_for_trigger:
+                                          - trigger: event
+                                            event_type: mobile_app_notification_action
+                                            event_data:
+                                              action: "{{ this.entity_id }}_keep"
+                                        timeout: !input response_timeout
+                                        continue_on_timeout: true
+
+                                      - if:
+                                          - condition: template
+                                            value_template: "{{ wait.trigger is none }}"
+                                        then:
+
+                                          - delay: !input shutdown_delay
+
+                                          - if:
+                                              - condition: state
+                                                entity_id: !input power_switch
+                                                state: "off"
+                                            then:
+                                              - variables:
+                                                  exit_reason: "Power switch was already turned off during shutdown delay."
+
+                                          - if:
+                                              - condition: template
+                                                value_template: "{{ exit_reason is none }}"
+                                            then:
+
+                                              - service: switch.turn_off
+                                                target:
+                                                  entity_id: !input power_switch
+
+                                              - service: notify.send_message
+                                                target:
+                                                  entity_id: !input notification_target
+                                                data:
+                                                  tag: "{{ this.attributes.id }}"
+                                                  title: "{{ this.attributes.friendly_name }}"
+                                                  message: "{{ shutdown_message }}"
+
+                                              - variables:
+                                                  exit_reason: "Appliance cycle completed and power was switched off."
+
+        # The active repeat has ended. Remove this automation from the registry
+        # and clean up IDs belonging to automations that no longer exist.
+        - variables:
+            current_ids: >-
+              {{ states(input_text_helper) | from_json(default=[]) }}
+            my_id: "{{ this.attributes.id | int }}"
+            valid_ids: >-
+              {% set ns = namespace(ids=[]) %}
+              {% for automation in states.automation %}
+                {% set automation_id = state_attr(automation.entity_id, 'id') %}
+                {% if automation_id is not none %}
+                  {% set ns.ids = ns.ids + [automation_id | int] %}
+                {% endif %}
+              {% endfor %}
+              {{ ns.ids }}
+            remaining_ids: >-
+              {{ current_ids
+                 | reject('equalto', my_id)
+                 | select('in', valid_ids)
+                 | list }}
+
+        - service: input_text.set_value
+          target:
+            entity_id: "{{ input_text_helper }}"
+          data:
+            value: "{{ remaining_ids | tojson }}"
+
+        - stop: "{{ exit_reason }}"
