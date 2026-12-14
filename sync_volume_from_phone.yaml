@@ -1,0 +1,66 @@
+blueprint:
+  name: Sync Phone Volume to Media Player
+  description: >
+    Synchronizes the phone's music volume with a selected
+    Home Assistant media player, unless the phone is ringing,
+    in a call, having an assistant conversation, or playing music.
+  domain: automation
+
+  input:
+    phone_device:
+      name: Phone
+      description: The phone you want to use to control the volume.
+      selector:
+        device:
+
+    target_player:
+      name: Target Media Player
+      description: Media player whose volume should be synchronized.
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+
+trigger_variables:
+  phone_device: !input phone_device
+
+  phone_volume_entity: >
+    {{ device_entities(phone_device)
+       | select('match', '^sensor\\..*_volume_level_music$')
+       | list | first }}
+
+variables:
+  phone_audio_entity: >
+    {{ device_entities(phone_device)
+       | select('match', '^sensor\\..*_audio_mode$')
+       | list | first }}
+
+  phone_music_entity: >
+    {{ device_entities(phone_device)
+       | select('match', '^binary_sensor\\..*_music_active$')
+       | list | first }}
+
+triggers:
+  - trigger: event
+    event_type: state_changed
+    event_data:
+      entity_id: "{{ phone_volume_entity }}"
+
+conditions:
+  - condition: template
+    value_template: >
+      {{     not is_state(phone_audio_entity, 'ringing')
+         and not is_state(phone_audio_entity, 'in_call')
+         and not is_state(phone_audio_entity, 'assistant_conversation')
+         and not is_state(phone_music_entity, 'on') }}
+
+actions:
+  - action: media_player.volume_set
+    target:
+      entity_id: !input target_player
+    data:
+      volume_level: >
+        {{ states(phone_volume_entity) | float(0) /
+        state_attr(phone_volume_entity, "max") }}
+
+mode: single
